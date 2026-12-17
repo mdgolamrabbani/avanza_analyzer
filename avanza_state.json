@@ -1,0 +1,246 @@
+{
+ "watchlist": [
+  {
+   "orderBookId": "480188",
+   "query": "Clavister",
+   "title": "Clavister (CLAV)",
+   "name": "Clavister",
+   "ticker": "CLAV",
+   "currency": "SEK",
+   "market": "First North Stockholm",
+   "flag": "SE",
+   "added_at": "2026-12-17T15:24:22+01:00"
+  }
+ ],
+ "analyses": {
+  "480188": {
+   "orderBookId": "480188",
+   "name": "Clavister",
+   "ticker": "CLAV",
+   "title": "Clavister (CLAV)",
+   "currency": "SEK",
+   "market": "First North Stockholm",
+   "flag": "SE",
+   "query": "Clavister",
+   "price": 6.88,
+   "change_percent": -4.04,
+   "change_value": -0.29,
+   "updated_at": "2026-12-17T15:24:23+01:00",
+   "epoch": 1797517463.0537233,
+   "market_open": true,
+   "daily_bars": 251,
+   "intraday_bars": 74,
+   "intraday_note": "Today's session, 5-minute bars",
+   "swing_score": 55.7,
+   "swing_signal": "STRONG BUY",
+   "intraday_score": -49.6,
+   "intraday_signal": "STRONG SELL",
+   "combined_score": 13.6,
+   "overall_signal": "HOLD",
+   "strategy": "SWING_WAIT",
+   "action": "BUY ON PULLBACK",
+   "recommendation": "Daily trend is still positive (+55.7, STRONG BUY) but intraday momentum is weak (-49.6). Wait for price to reclaim VWAP/EMA9, or buy a small position near support; hold up to 3-4 days, stop at 6.36, target 7.92. If you already hold and are down: daily score +55.7 still supports a possible rebound within 3-4 days; keep the swing stop at 6.36 and avoid averaging down below it.",
+   "trade_plan": {
+    "entry": 6.88,
+    "day_stop": 6.8,
+    "day_target": 6.99,
+    "day_risk_pct": 1.11,
+    "day_reward_risk": 1.5,
+    "swing_stop": 6.36,
+    "swing_target": 7.92,
+    "swing_risk_pct": 7.55,
+    "swing_reward_risk": 2.0,
+    "atr_daily": 0.346,
+    "atr_intraday": 0.048,
+    "vwap": 7.035
+   },
+   "swing_components": [
+    {
+     "name": "Trend (SMA20/50/200)",
+     "value": "SMA20 5.50 | SMA50 4.75 | SMA200 4.64",
+     "score": 1.0,
+     "weight": 20,
+     "reading": "Uptrend — price above key moving averages (SMA50 > SMA200, golden-cross structure)"
+    },
+    {
+     "name": "Price vs EMA20",
+     "value": "EMA20 5.83 (rising)",
+     "score": 1.0,
+     "weight": 10,
+     "reading": "Price above rising EMA20 — short-term bullish"
+    },
+    {
+     "name": "MACD (12,26,9)",
+     "value": "MACD 0.689 | signal 0.525 | hist +0.164",
+     "score": 0.5,
+     "weight": 15,
+     "reading": "Bullish but momentum fading (histogram shrinking)"
+    },
+    {
+     "name": "RSI (14)",
+     "value": "76.4",
+     "score": -0.35,
+     "weight": 15,
+     "reading": "Overbought zone — chasing risk, prefer pullbacks"
+    },
+    {
+     "name": "ADX / DMI (14)",
+     "value": "ADX 51.2 | +DI 44.1 | -DI 4.8",
+     "score": 1.0,
+     "weight": 10,
+     "reading": "Strong trend (ADX 51.2); +DI above -DI (44.1 vs 4.8)"
+    },
+    {
+     "name": "OBV (10-day slope)",
+     "value": "OBV change +36.31M",
+     "score": 1.0,
+     "weight": 10,
+     "reading": "Rising — accumulation (buyers in control)"
+    },
+    {
+     "name": "Volume confirmation",
+     "value": "0.97x 20-day avg",
+     "score": -0.2,
+     "weight": 5,
+     "reading": "Normal volume (1.0x avg)"
+    },
+    {
+     "name": "52-week High/Low",
+     "value": "2.77 – 7.29",
+     "score": 0.491,
+     "weight": 5,
+     "reading": "In mid-range (91% of 52-week range)"
+    },
+    {
+     "name": "SuperTrend (10,3)",
+     "value": "5.97",
+     "score": 1.0,
+     "weight": 5,
+     "reading": "Uptrend — price above SuperTrend line"
+    },
+    {
+     "name": "Money Flow Index (14)",
+     "value": "89.7",
+     "score": -0.6,
+     "weight": 5,
+     "reading": "Overbought money flow — stretched"
+    }
+   ],
+   "intraday_components": [
+    {
+     "name": "VWAP (session)",
+     "value": "VWAP 7.04 | price 6.88",
+     "score": -1.0,
+     "weight": 20,
+     "reading": "Below VWAP — sellers in control (-2.21%)"
+    },
+    {
+     "name": "EMA9 / EMA20 (intraday)",
+     "value": "EMA9 6.90 | EMA20 6.93",
+     "score": -1.0,
+     "weight": 15,
+     "reading": "EMA9 below falling EMA20 — short-term downtrend"
+    },
+    {
+     "name": "MACD (intraday)",
+     "value": "MACD -0.027 | signal -0.023 | hist -0.004",
+     "score": -1.0,
+     "weight": 12,
+     "reading": "Bearish — histogram negative and falling"
+    },
+    {
+     "name": "RSI (intraday)",
+     "value": "41.9",
+     "score": -0.4,
+     "weight": 10,
+     "reading": "Weak momentum"
+    },
+    {
+     "name": "Momentum (last 6 bars)",
+     "value": "-0.94%",
+     "score": -1.0,
+     "weight": 8,
+     "reading": "Negative 30-min momentum (-0.94%)"
+    },
+    {
+     "name": "Volume surge (last bar)",
+     "value": "0.69x 20-bar avg",
+     "score": 0.2,
+     "weight": 10,
+     "reading": "Normal volume (0.7x avg)"
+    },
+    {
+     "name": "Stochastic (intraday)",
+     "value": "%K 13.0 | %D 21.4",
+     "score": 0.4,
+     "weight": 8,
+     "reading": "Oversold zone"
+    },
+    {
+     "name": "Daily trend filter",
+     "value": "STRONG BUY",
+     "score": 0.557,
+     "weight": 12,
+     "reading": "Daily swing score +55.7 (STRONG BUY) — daily tailwind"
+    }
+   ],
+   "reasons_bullish": [
+    "Trend (SMA20/50/200): Uptrend — price above key moving averages (SMA50 > SMA200, golden-cross structure)",
+    "Price vs EMA20: Price above rising EMA20 — short-term bullish",
+    "ADX / DMI (14): Strong trend (ADX 51.2); +DI above -DI (44.1 vs 4.8)",
+    "OBV (10-day slope): Rising — accumulation (buyers in control)"
+   ],
+   "reasons_bearish": [
+    "VWAP (session): Below VWAP — sellers in control (-2.21%)",
+    "EMA9 / EMA20 (intraday): EMA9 below falling EMA20 — short-term downtrend",
+    "MACD (intraday): Bearish — histogram negative and falling",
+    "Momentum (last 6 bars): Negative 30-min momentum (-0.94%)"
+   ],
+   "indicators": {
+    "sma20": 5.503649999999995,
+    "sma50": 4.74526,
+    "sma200": 4.643030000000005,
+    "ema20": 5.8306104497534275,
+    "macd": 0.6888023669200924,
+    "macd_signal": 0.5249497799895557,
+    "macd_hist": 0.16385258693053673,
+    "rsi": 76.44429735795717,
+    "adx": 51.15222664382304,
+    "plus_di": 44.149727103517364,
+    "minus_di": 4.791991222487064,
+    "atr": 0.3461586799725774,
+    "mfi": 89.70224694016255,
+    "supertrend": 5.967076551653484,
+    "supertrend_dir": 1,
+    "vwap": 7.03528502534866
+   }
+  }
+ },
+ "alerts": [
+  {
+   "time": "2026-12-16T21:54:39+01:00",
+   "epoch": 1797454479.6046777,
+   "orderBookId": "5240",
+   "name": "Ericsson B",
+   "from": "BUY",
+   "to": "HOLD / WAIT",
+   "price": 104.7,
+   "currency": "SEK",
+   "score": -9.7,
+   "message": "Ericsson B: BUY -> HOLD / WAIT at 104.7 SEK"
+  },
+  {
+   "time": "2026-12-17T15:18:10+01:00",
+   "epoch": 1797517090.1746829,
+   "orderBookId": "5235",
+   "name": "Atlas Copco B",
+   "from": "STRONG SELL",
+   "to": "SELL",
+   "price": 165.85,
+   "currency": "SEK",
+   "score": -26.6,
+   "message": "Atlas Copco B: STRONG SELL -> SELL at 165.85 SEK"
+  }
+ ],
+ "last_refresh": "2026-12-17T15:24:23+01:00"
+}
