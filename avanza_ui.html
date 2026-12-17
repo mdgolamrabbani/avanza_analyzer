@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Avanza Signal Dashboard</title>
+<title>Avanza Day Trade Dashboard</title>
 <style>
   :root {
     --bg: #0b1220;
@@ -227,13 +227,14 @@
 
   .rec { margin: 0; font-size: 13.5px; color: #c9d6e8; line-height: 1.55; }
 
-  .plan { display: grid; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 8px; }
+  .plan { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; }
   .tile { background: rgba(11, 18, 32, 0.55); border: 1px solid rgba(34, 48, 74, 0.7); border-radius: 10px; padding: 8px 10px; }
   .tile .t-label { font-size: 11px; color: var(--muted-2); text-transform: uppercase; letter-spacing: 0.5px; }
   .tile .t-val { font-size: 14.5px; font-weight: 700; margin-top: 1px; font-variant-numeric: tabular-nums; }
   .tile .t-sub { font-size: 11px; color: var(--muted-2); margin-top: 1px; }
   .tile.stop .t-val { color: #fca5a5; }
   .tile.target .t-val { color: #86efac; }
+  .tile.close .t-val { color: var(--accent); }
 
   .reasons { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   @media (max-width: 560px) { .reasons { grid-template-columns: 1fr; } .score-line { grid-template-columns: 105px 1fr 92px; } }
@@ -306,8 +307,8 @@
   <div class="brand">
     <div class="brand-mark">A</div>
     <div>
-      <h1>Avanza Signal Dashboard</h1>
-      <small>Technical buy / sell signals &middot; updated automatically</small>
+      <h1>Avanza Day Trade Dashboard</h1>
+      <small>Day-trade BUY / NOT BUY signals &middot; 09:00&ndash;17:00 Stockholm</small>
     </div>
   </div>
   <div class="status-group">
@@ -321,8 +322,8 @@
 <main>
   <section class="hero">
     <div>
-      <h2>Find a share, read the signal</h2>
-      <p>Search a Swedish stock by name or ticker. The dashboard combines a daily/swing score (3&ndash;4 day holding) with an intraday day-trade score (buy in the morning, sell later the same day if profitable), then runs the analysis again every 10 minutes in the background.</p>
+      <h2>Find a share, get the day-trade call</h2>
+      <p>Search a Swedish stock by name or ticker. You get a single BUY or NOT BUY suggestion for the 09:00&ndash;17:00 Stockholm session. It uses the same intraday indicators and daily trend filter as before, without the 3&ndash;4 day swing holding plan, plus a rough suggested closing price for reference only. It re-runs every 10 minutes in the background.</p>
     </div>
     <div class="search-wrap" id="search-wrap">
       <div class="search-box">
@@ -357,13 +358,13 @@
     <div class="empty">
       <div class="big">&#128200;</div>
       <h3>No shares tracked yet</h3>
-      <p>Type a company name or ticker above and press <strong>Analyze</strong>. A card appears with the current price, BUY / SELL / HOLD recommendation, score breakdown, trade plan and all indicator values.</p>
+      <p>Type a company name or ticker above and press <strong>Analyze</strong>. A card appears with a day-trade <strong>BUY / NOT BUY</strong> suggestion, entry, stop-loss, target, reasons and the indicator breakdown.</p>
     </div>
   </section>
 </main>
 
 <footer>
-  <strong>Disclaimer:</strong> This tool is for technical-analysis education only and is not personal investment advice. Signals are calculated from public Avanza price data and can be delayed, incomplete or wrong, especially outside Stockholm trading hours. Always do your own research and consider your risk tolerance before trading. &middot; Data source: avanza.se public endpoints (unofficial).
+  <strong>Disclaimer:</strong> This tool is for technical-analysis education only and is not personal investment advice. Day-trade signals are calculated from public Avanza price data for the 09:00&ndash;17:00 Stockholm session and can be delayed, incomplete or wrong. Always do your own research and consider your risk tolerance before trading. &middot; Data source: avanza.se public endpoints (unofficial).
 </footer>
 
 <div class="toast" id="toast"></div>
@@ -434,6 +435,7 @@ function stockholmDateTime(iso) {
 }
 function sigClass(sig) {
   const s = String(sig || "").toUpperCase();
+  if (s === "NOT BUY" || s === "NO TRADE" || s === "HOLD / WAIT" || s === "WAIT") return "hold";
   if (s.includes("STRONG BUY")) return "buy";
   if (s.includes("BUY")) return "buy";
   if (s.includes("STRONG SELL")) return "sell";
@@ -565,19 +567,22 @@ function renderCard(a) {
       '<div class="card-foot"><span>Try "Refresh now" in a moment, or remove and add the share again.</span></div></article>';
   }
 
-  const cls = sigClass(a.overall_signal);
+  const suggestion = a.suggestion || (a.day_trade && a.day_trade.suggestion) || "NOT BUY";
+  const cls = sigClass(suggestion);
   const chg = num(a.change_percent);
   const chgCls = chg === null ? "flat" : chg > 0 ? "up" : chg < 0 ? "down" : "flat";
   const chgTxt = chg === null ? "&ndash;" : (chg > 0 ? "+" : chg < 0 ? "\u2212" : "") + Math.abs(chg).toFixed(2) + "%";
   const chgVal = num(a.change_value);
   const chgValTxt = chgVal === null ? "" : " (" + (chgVal > 0 ? "+" : chgVal < 0 ? "\u2212" : "") + Math.abs(chgVal).toFixed(2) + ")";
   const p = a.trade_plan || {};
-  const actionCls = sigClass(a.action);
+  const actionCls = sigClass(suggestion);
   const cur = esc(a.currency || "");
   const metaBits = [a.market, a.flag].filter(Boolean).map(esc);
-  const swingOpen = openDetails.has("swing:" + a.orderBookId) ? " open" : "";
   const intraOpen = openDetails.has("intra:" + a.orderBookId) ? " open" : "";
+  const dailyOpen = openDetails.has("daily:" + a.orderBookId) ? " open" : "";
   const showIntra = Array.isArray(a.intraday_components) && a.intraday_components.length > 0;
+  const showDaily = Array.isArray(a.swing_components) && a.swing_components.length > 0;
+  const targetPct = num(p.day_risk_pct) !== null ? (p.day_risk_pct * (p.day_reward_risk || 1.5)) : null;
 
   const staleWarn = a.error ? '<div class="warn-note">Last refresh failed (' + esc(a.error) + '). Showing the most recent successful analysis from ' + stockholmTime(a.updated_at) + '.</div>' : "";
 
@@ -591,32 +596,43 @@ function renderCard(a) {
     '<div class="price-row">' +
       '<div class="price">' + fmt(a.price, 2) + '<span class="ccy">' + cur + '</span></div>' +
       '<span class="change ' + chgCls + '">' + chgTxt + chgValTxt + '</span>' +
-      '<span class="badge ' + cls + '">' + esc(a.overall_signal) + '</span>' +
+      '<span class="badge ' + cls + '">' + esc(suggestion) + '</span>' +
     '</div>' +
     '<div class="scores">' +
-      scoreLine("Swing 3\u20134 days", a.swing_score, a.swing_signal) +
-      scoreLine("Intraday / day trade", a.intraday_score, a.intraday_signal) +
-      scoreLine("Combined", a.combined_score, a.overall_signal) +
+      scoreLine("Day-trade score", a.intraday_score, a.intraday_signal) +
+      scoreLine("Daily trend filter", a.swing_score, a.swing_signal) +
     '</div>' +
     '<div class="action-row">' +
-      '<span class="action-pill ' + actionCls + '">' + esc(a.action) + '</span>' +
+      '<span class="action-pill ' + actionCls + '">' + esc(suggestion) + '</span>' +
       '<span class="strategy-tag">' + esc(String(a.strategy || "").replace(/_/g, " ")) + '</span>' +
-      '<span class="meta">' + (a.market_open ? "Market open" : "Market closed \u2013 plan for next session") + '</span>' +
+      '<span class="meta">' + (a.market_open ? "Day-trade window open until 17:00" : "Market closed \u2013 plan for next session") + '</span>' +
     '</div>' +
     '<p class="rec">' + esc(a.recommendation) + '</p>' +
     '<div class="plan">' +
       planTile("Entry", fmt(p.entry, 2), cur) +
       planTile("Day stop", fmt(p.day_stop, 2), (num(p.day_risk_pct) !== null ? "\u2212" + Math.abs(p.day_risk_pct).toFixed(2) + "%" : ""), "stop") +
-      planTile("Day target", fmt(p.day_target, 2), (num(p.day_risk_pct) !== null ? "+" + (p.day_risk_pct * (p.day_reward_risk || 1.5)).toFixed(2) + "%" : ""), "target") +
-      planTile("Swing stop", fmt(p.swing_stop, 2), (num(p.swing_risk_pct) !== null ? "\u2212" + Math.abs(p.swing_risk_pct).toFixed(2) + "%" : ""), "stop") +
-      planTile("Swing target", fmt(p.swing_target, 2), (num(p.swing_risk_pct) !== null ? "+" + (p.swing_risk_pct * (p.swing_reward_risk || 2)).toFixed(2) + "%" : ""), "target") +
+      planTile("Day target", fmt(p.day_target, 2), (targetPct !== null ? "+" + targetPct.toFixed(2) + "%" : ""), "target") +
+      planTile("Reward : risk", (num(p.day_reward_risk) !== null ? fmt(p.day_reward_risk, 1) : "1,5") + " : 1", "sell by 17:00") +
+      planTile(
+        "Suggested close",
+        fmt(p.suggested_close, 2),
+        num(p.suggested_close_low) !== null && num(p.suggested_close_high) !== null
+          ? fmt(p.suggested_close_low, 2) + "\u2013" + fmt(p.suggested_close_high, 2)
+          : "",
+        "close"
+      ) +
     '</div>' +
     '<div class="reasons">' +
       reasonBox("Bullish signals", a.reasons_bullish, "bull") +
       reasonBox("Bearish signals", a.reasons_bearish, "bear") +
     '</div>' +
-    '<details class="comps" data-detail-key="swing:' + oid + '"' + swingOpen + '>' +
-      '<summary>Indicator breakdown \u2013 daily / swing (' + (Array.isArray(a.swing_components) ? a.swing_components.length : 0) + ' indicators)</summary>' +
+    (showIntra ? '<details class="comps" data-detail-key="intra:' + oid + '"' + intraOpen + '>' +
+      '<summary>Indicator breakdown \u2013 day trade (' + a.intraday_components.length + ' indicators)</summary>' +
+      '<table class="comp-table"><thead><tr><th>Indicator</th><th>Value</th><th>Score</th><th>Weight</th><th>Reading</th></tr></thead>' +
+      '<tbody>' + compRows(a.intraday_components) + '</tbody></table>' +
+    '</details>' : '') +
+    (showDaily ? '<details class="comps" data-detail-key="daily:' + oid + '"' + dailyOpen + '>' +
+      '<summary>Daily backdrop indicators \u2013 filter only (' + a.swing_components.length + ' indicators)</summary>' +
       '<table class="comp-table"><thead><tr><th>Indicator</th><th>Value</th><th>Score</th><th>Weight</th><th>Reading</th></tr></thead>' +
       '<tbody>' + compRows(a.swing_components) + '</tbody></table>' +
       '<div class="comp-group-title">Key values</div>' +
@@ -626,12 +642,8 @@ function renderCard(a) {
         ' &middot; ATR ' + fmt(a.indicators && a.indicators.atr, 2) +
         ' &middot; MFI ' + fmt(a.indicators && a.indicators.mfi, 1) +
         ' &middot; SuperTrend ' + (a.indicators && a.indicators.supertrend_dir === 1 ? "up" : a.indicators && a.indicators.supertrend_dir === -1 ? "down" : "&ndash;") +
-        ' &middot; VWAP ' + fmt(a.indicators && a.indicators.vwap, 2) + '</div>' +
-    '</details>' +
-    (showIntra ? '<details class="comps" data-detail-key="intra:' + oid + '"' + intraOpen + '>' +
-      '<summary>Indicator breakdown \u2013 intraday (' + a.intraday_components.length + ' indicators)</summary>' +
-      '<table class="comp-table"><thead><tr><th>Indicator</th><th>Value</th><th>Score</th><th>Weight</th><th>Reading</th></tr></thead>' +
-      '<tbody>' + compRows(a.intraday_components) + '</tbody></table>' +
+        ' &middot; VWAP ' + fmt(a.indicators && a.indicators.vwap, 2) +
+        ' &middot; Weekly candles ' + signed(a.indicators && a.indicators.candlestick_score, 2) + '</div>' +
     '</details>' : '') +
     '<div class="card-foot">' +
       '<span>Updated ' + stockholmTime(a.updated_at) + ' (Stockholm)</span><span class="sep">&middot;</span>' +
@@ -707,7 +719,7 @@ function render() {
     watchlistEl.innerHTML = '<div class="empty">' +
       '<div class="big">&#128200;</div>' +
       '<h3>No shares tracked yet</h3>' +
-      '<p>Type a company name or ticker above and press <strong>Analyze</strong>. A card appears with the current price, BUY / SELL / HOLD recommendation, score breakdown, trade plan and all indicator values.</p>' +
+      '<p>Type a company name or ticker above and press <strong>Analyze</strong>. A card appears with a day-trade <strong>BUY / NOT BUY</strong> suggestion, entry, stop-loss, target, reasons and the indicator breakdown.</p>' +
       '</div>';
   } else {
     watchlistEl.innerHTML = items.map(renderCard).join("");

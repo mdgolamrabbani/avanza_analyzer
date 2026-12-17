@@ -11,16 +11,16 @@ What it does
 * Searches Avanza's public stock API for a share name / ticker.
 * Fetches daily OHLC (1 year) and intraday OHLC (today 5-min, or the latest
   session 10-min outside market hours) from Avanza's price-chart API.
-* Computes the indicators from avanza.md (Tier 1 + key Tier 2):
-  SMA20/50/200, EMA20, MACD, RSI, ADX/DMI, ATR, Bollinger Bands, Stochastic,
-  OBV, Volume ratio, 52-week high/low, SuperTrend, MFI, VWAP, intraday
-  EMA9/20, Stochastic, RSI, MACD and ROC.
-* Produces a daily/swing score and an intraday/day-trade score, a combined
-  signal (STRONG BUY / BUY / HOLD / SELL / STRONG SELL), a trade plan (entry,
-  stop-loss, take-profit for day trade and 3-4 day swing) and plain-English
-  reasons.
+* Computes the intraday day-trade indicators used before: VWAP, EMA9/EMA20,
+  MACD, RSI, short-term momentum, volume surge, Stochastic and a daily trend
+  filter. The daily trend filter keeps the full daily-indicator backdrop
+  (including the 7-week candlestick patterns) only as a filter; there is no
+  3-4 day swing/holding recommendation or swing trade plan.
+* Produces a single day-trade suggestion -- BUY or NOT BUY -- for the
+  09:00-17:00 Stockholm session, with an entry, stop-loss, take-profit plan and
+  plain-English reasons.
 * Runs a background thread that refreshes every 10 minutes (configurable)
-  and records alerts when the overall signal changes.
+  and records alerts when the day-trade suggestion changes.
 * Serves a local single-page website (avanza_ui.html) with auto-updating
   cards.
 
@@ -37,7 +37,7 @@ import threading
 import time
 import traceback
 import webbrowser
-from datetime import datetime, time as dtime
+from datetime import datetime, timedelta, time as dtime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
@@ -54,6 +54,14 @@ UI_FILE = os.path.join(BASE_DIR, "avanza_ui.html")
 
 SEARCH_URL = "https://www.avanza.se/_api/search/filtered-search"
 CHART_URL = "https://www.avanza.se/_api/price-chart/stock/{orderbook_id}"
+
+CANDLE_WEEKS = 7      # number of most recent weekly candles to scan for patterns
+CANDLE_WEIGHT = 15    # weight of the candlestick component in the daily backdrop score
+DAY_TRADE_OPEN = dtime(9, 0)     # Stockholm day-trade session
+DAY_TRADE_CLOSE = dtime(17, 0)   # exit day trades by this time
+DAY_TRADE_BUY_SCORE = 25         # intraday score needed for BUY
+DAY_TRADE_STRONG_SCORE = 45      # intraday score for a strong setup
+DAY_TRADE_DAILY_FLOOR = -40      # daily backdrop must be above this
 
 STOCKHOLM = ZoneInfo("Europe/Stockholm")
 HTTP_HEADERS = {
@@ -74,9 +82,9 @@ def now_iso() -> str:
 
 
 def market_open_approx() -> bool:
-    """Approximate Stockholm trading hours (ignores holidays)."""
+    """Approximate Stockholm day-trade hours: Mon-Fri 09:00-17:00 (ignores holidays)."""
     n = now_local()
-    return n.weekday() < 5 and dtime(9, 0) <= n.time() <= dtime(17, 30)
+    return n.weekday() < 5 and DAY_TRADE_OPEN <= n.time() < DAY_TRADE_CLOSE
 
 
 def to_float(value) -> float | None:
@@ -500,6 +508,251 @@ def williams_r(highs, lows, closes, period=14):
 
 
 # ---------------------------------------------------------------------------
+# Weekly candlestick patterns
+# ---------------------------------------------------------------------------
+
+
+def weekly_candles(bars):
+    """Aggregate daily OHLCV bars into weekly (ISO Monday-Sunday) OHLCV candles."""
+    weeks = []
+    cur_key = None
+    for b in bars or []:
+        d = bar_date(b)
+        iso = d.isocalendar()
+        key = (iso[0], iso[1])
+        if key != cur_key:
+            cur_key = key
+            weeks.append(
+                {
+                    "key": f"{iso[0]}-W{iso[1]:02d}",
+                    "week_no": iso[1],
+                    "week_start": d - timedelta(days=d.weekday()),
+                    "open": float(b["open"]),
+                    "high": float(b["high"]),
+                    "low": float(b["low"]),
+                    "close": float(b["close"]),
+                    "volume": float(b.get("volume") or 0.0),
+                    "days": 1,
+                    "last_date": d,
+                }
+            )
+        else:
+            w = weeks[-1]
+            w["high"] = max(w["high"], float(b["high"]))
+            w["low"] = min(w["low"], float(b["low"]))
+            w["close"] = float(b["close"])
+            w["volume"] += float(b.get("volume") or 0.0)
+            w["days"] += 1
+            w["last_date"] = d
+    return weeks
+
+
+def _candle_metrics(c):
+    o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
+    rng = max(0.0, h - l)
+    body = abs(cl - o)
+    upper = max(0.0, h - max(o, cl))
+    lower = max(0.0, min(o, cl) - l)
+    return {
+        "o": o,
+        "h": h,
+        "l": l,
+        "c": cl,
+        "range": rng,
+        "body": body,
+        "upper": upper,
+        "lower": lower,
+        "bull": cl > o,
+        "bear": cl < o,
+    }
+
+
+def _prior_weekly_trend(weeks, idx, lookback=4, threshold=0.02):
+    """Trend into week idx based on the prior weeks' closes: +1 up, -1 down, 0 flat."""
+    if idx < 1:
+        return 0
+    j = max(0, idx - lookback)
+    base = weeks[j]["close"]
+    if base <= 0:
+        return 0
+    chg = weeks[idx - 1]["close"] / base - 1.0
+    if chg > threshold:
+        return 1
+    if chg < -threshold:
+        return -1
+    return 0
+
+
+def detect_weekly_candlestick_patterns(weeks, lookback_weeks=CANDLE_WEEKS):
+    """Detect classic candlestick patterns whose final candle sits in the last N weekly candles.
+
+    Returns a list of dicts: pattern, score (-1..+1), bias, week, week_no, index, days, note.
+    Patterns are evaluated on the aggregated weekly OHLC candles, using prior weeks for trend context.
+    """
+    n = len(weeks)
+    if n == 0:
+        return []
+    start = max(0, n - lookback_weeks)
+    m = [_candle_metrics(w) for w in weeks]
+    found = []
+
+    def add(i, pattern, score, note=""):
+        w = weeks[i]
+        bias = "Bullish" if score > 0 else ("Bearish" if score < 0 else "Neutral")
+        found.append(
+            {
+                "pattern": pattern,
+                "score": float(score),
+                "bias": bias,
+                "week": w["key"],
+                "week_no": w["week_no"],
+                "index": i,
+                "days": w["days"],
+                "note": note,
+            }
+        )
+
+    for i in range(start, n):
+        cur = m[i]
+        trend = _prior_weekly_trend(weeks, i)
+        rng, body = cur["range"], cur["body"]
+
+        # --- single-candle patterns ---
+        if rng > 0:
+            hammer_shape = cur["lower"] >= 2.0 * body and cur["upper"] <= 0.15 * rng and body <= 0.40 * rng
+            star_shape = cur["upper"] >= 2.0 * body and cur["lower"] <= 0.15 * rng and body <= 0.40 * rng
+            if body > 0 and hammer_shape:
+                if trend < 0:
+                    add(i, "Hammer", 0.6)
+                elif trend > 0:
+                    add(i, "Hanging Man", -0.4)
+            elif body > 0 and star_shape:
+                if trend > 0:
+                    add(i, "Shooting Star", -0.6)
+                elif trend < 0:
+                    add(i, "Inverted Hammer", 0.4)
+            elif body <= 0.10 * rng:
+                add(i, "Doji", 0.0, "indecision")
+            if body >= 0.75 * rng:
+                if cur["bull"]:
+                    add(i, "Bullish marubozu", 0.25)
+                elif cur["bear"]:
+                    add(i, "Bearish marubozu", -0.25)
+
+        # --- two-candle patterns (previous week + current week) ---
+        if i >= 1:
+            p = m[i - 1]
+            if p["body"] > 0 and cur["body"] > 0:
+                p_mid = (p["o"] + p["c"]) / 2.0
+                contained = (
+                    max(cur["o"], cur["c"]) <= max(p["o"], p["c"])
+                    and min(cur["o"], cur["c"]) >= min(p["o"], p["c"])
+                    and cur["body"] < p["body"]
+                )
+                if p["bear"] and cur["bull"]:
+                    if cur["o"] <= p["c"] and cur["c"] >= p["o"] and cur["body"] > p["body"]:
+                        add(i, "Bullish Engulfing", 0.8 + (0.1 if trend < 0 else 0.0))
+                    elif cur["o"] < p["c"] and p_mid < cur["c"] < p["o"]:
+                        add(i, "Piercing Line", 0.6)
+                    elif contained:
+                        add(i, "Bullish Harami", 0.4)
+                elif p["bull"] and cur["bear"]:
+                    if cur["o"] >= p["c"] and cur["c"] <= p["o"] and cur["body"] > p["body"]:
+                        add(i, "Bearish Engulfing", -(0.8 + (0.1 if trend > 0 else 0.0)))
+                    elif cur["o"] > p["c"] and p["o"] < cur["c"] < p_mid:
+                        add(i, "Dark Cloud Cover", -0.6)
+                    elif contained:
+                        add(i, "Bearish Harami", -0.4)
+
+        # --- three-candle patterns ---
+        if i >= 2:
+            a, b = m[i - 2], m[i - 1]
+            if a["body"] > 0:
+                small_middle = b["body"] <= 0.35 * a["body"]
+                a_mid = (a["o"] + a["c"]) / 2.0
+                if a["bear"] and small_middle and cur["bull"] and cur["c"] > a_mid:
+                    add(i, "Morning Star", 0.9)
+                elif a["bull"] and small_middle and cur["bear"] and cur["c"] < a_mid:
+                    add(i, "Evening Star", -0.9)
+            trio = (a, b, cur)
+            if all(x["range"] > 0 and x["bull"] and x["body"] >= 0.5 * x["range"] for x in trio):
+                if b["c"] > a["c"] and cur["c"] > b["c"] and cur["c"] >= a["c"]:
+                    add(i, "Three White Soldiers", 0.7)
+            if all(x["range"] > 0 and x["bear"] and x["body"] >= 0.5 * x["range"] for x in trio):
+                if b["c"] < a["c"] and cur["c"] < b["c"] and cur["c"] <= a["c"]:
+                    add(i, "Three Black Crows", -0.7)
+
+    return found
+
+
+def weekly_candlestick_signal(daily_bars, lookback_weeks=CANDLE_WEEKS):
+    """Score candlestick patterns over the last N weekly candles (recency-weighted, clamped -1..+1)."""
+    weeks = weekly_candles(daily_bars or [])
+    if not weeks:
+        return {
+            "score": 0.0,
+            "value": "n/a",
+            "reading": "Not enough history for weekly candlesticks",
+            "patterns": [],
+            "weeks": 0,
+        }
+    recent = weeks[-lookback_weeks:]
+    if len(recent) < 2:
+        return {
+            "score": 0.0,
+            "value": "n/a",
+            "reading": f"Not enough weekly candles (need at least 2, have {len(recent)})",
+            "patterns": [],
+            "weeks": len(recent),
+        }
+
+    # Keep only the most recent occurrence of each pattern name so a pattern that
+    # repeats across several weeks (e.g. Three Black Crows on a long slide) is not
+    # counted once per week and cannot drown out everything else.
+    latest_by_name = {}
+    for d in detect_weekly_candlestick_patterns(weeks, lookback_weeks):
+        prev = latest_by_name.get(d["pattern"])
+        if prev is None or (d["index"], abs(d["score"])) > (prev["index"], abs(prev["score"])):
+            latest_by_name[d["pattern"]] = d
+    found = sorted(latest_by_name.values(), key=lambda d: (d["index"], d["score"]))
+    n = len(weeks)
+    total = 0.0
+    for d in found:
+        age = n - 1 - d["index"]  # 0 = newest weekly candle, 6 = oldest in the window
+        decay = max(0.25, 0.80 ** age)
+        d["recency_weight"] = round(decay, 3)
+        d["weighted"] = round(d["score"] * decay, 3)
+        total += d["score"] * decay
+    score = clamp(total)
+
+    bull = sum(1 for d in found if d["score"] > 0)
+    bear = sum(1 for d in found if d["score"] < 0)
+    if not found:
+        value = "No classic pattern"
+        reading = f"No classic candlestick pattern in the last {len(recent)} weekly candles — neutral"
+    else:
+        newest = sorted(found, key=lambda d: (-d["index"], -abs(d["score"])))[:3]
+        value = " · ".join(f"{d['pattern']} (W{d['week_no']})" for d in newest)
+        if score >= 0.15:
+            reading = f"Net bullish candlestick bias (recency-weighted; {bull} bullish vs {bear} bearish distinct patterns in last {len(recent)} weeks)"
+        elif score <= -0.15:
+            reading = f"Net bearish candlestick bias (recency-weighted; {bear} bearish vs {bull} bullish distinct patterns in last {len(recent)} weeks)"
+        else:
+            reading = f"Neutral / indecisive candles (recency-weighted; {bull} bullish vs {bear} bearish distinct patterns in last {len(recent)} weeks)"
+    last_week = weeks[-1]
+    if last_week["days"] < 5:
+        reading += f"; current week {last_week['key']} still forming ({last_week['days']}/5 days)"
+
+    return {
+        "score": round(score, 3),
+        "value": value,
+        "reading": reading,
+        "patterns": found,
+        "weeks": len(recent),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Analysis
 # ---------------------------------------------------------------------------
 
@@ -547,7 +800,7 @@ def top_reasons(comps, positive=True, limit=4):
     return out
 
 
-def build_swing_components(closes, highs, lows, volumes, price):
+def build_swing_components(closes, highs, lows, volumes, price, daily_bars=None):
     n = len(closes)
     comps = []
 
@@ -794,6 +1047,18 @@ def build_swing_components(closes, highs, lows, volumes, price):
             mfd = "Money flowing in (bullish)" if mfs > 0.1 else ("Money flowing out (bearish)" if mfs < -0.1 else "Balanced money flow")
         comps.append(comp("Money Flow Index (14)", f"{mf:.1f}", mfs, 5, mfd))
 
+    # 11) Weekly candlestick patterns — last 7 weekly candles (weight 15)
+    candle = weekly_candlestick_signal(daily_bars or [], CANDLE_WEEKS)
+    comps.append(
+        comp(
+            f"Candlestick patterns ({CANDLE_WEEKS} weeks)",
+            candle["value"],
+            candle["score"],
+            CANDLE_WEIGHT,
+            candle["reading"],
+        )
+    )
+
     return comps, {
         "sma20": s20,
         "sma50": s50,
@@ -810,6 +1075,8 @@ def build_swing_components(closes, highs, lows, volumes, price):
         "mfi": mf,
         "supertrend": st_val,
         "supertrend_dir": st_dir,
+        "candlestick_score": candle["score"],
+        "candlestick_patterns": candle["patterns"],
     }
 
 
@@ -980,7 +1247,7 @@ def build_intraday_components(bars, swing_score, swing_signal, price):
 
     # 8) Daily trend overlay (weight 12)
     overlay = clamp(swing_score / 100.0, -1.0, 1.0)
-    od = f"Daily swing score {swing_score:+.1f} ({swing_signal})"
+    od = f"Daily backdrop score {swing_score:+.1f} ({swing_signal})"
     if overlay > 0.2:
         od += " — daily tailwind"
     elif overlay < -0.2:
@@ -991,47 +1258,101 @@ def build_intraday_components(bars, swing_score, swing_signal, price):
     return comps, {"vwap": vwap, "atr": intr_atr, "bars": n}
 
 
-def build_recommendation(price, swing_score, swing_sig, intra_score, intra_sig, combined, plan, market_open):
-    not_open_note = "" if market_open else " Market is currently closed (approx. hours) — treat this as a plan for the next session."
-    if intra_score >= 25 and swing_score > -40:
+def estimate_closing_price(price, intraday, intra_score, swing_score, atr_daily, market_open):
+    """Rough suggested closing price for the current (or next) session.
+
+    This is an educational estimate, not a forecast: it takes the current price and
+    tilts it by the intraday score, the daily backdrop and recent 30-minute momentum,
+    scaled by daily ATR and the portion of the 09:00-17:00 session still remaining.
+    When the market is closed it produces a full-session estimate for the next session.
+    """
+    if not price or price <= 0:
+        return None
+    atr_d = atr_daily if atr_daily and atr_daily > 0 else price * 0.02
+    if market_open:
+        now = now_local()
+        start = now.replace(hour=DAY_TRADE_OPEN.hour, minute=DAY_TRADE_OPEN.minute, second=0, microsecond=0)
+        end = now.replace(hour=DAY_TRADE_CLOSE.hour, minute=DAY_TRADE_CLOSE.minute, second=0, microsecond=0)
+        total = max(1.0, (end - start).total_seconds())
+        remaining = max(0.05, min(1.0, (end - now).total_seconds() / total))
+        scope = "today's close"
+    else:
+        remaining = 1.0
+        scope = "next session's close"
+
+    closes = [b["close"] for b in (intraday or []) if b.get("close")]
+    if len(closes) >= 7 and closes[-7]:
+        roc6 = closes[-1] / closes[-7] - 1.0
+    else:
+        roc6 = 0.0
+
+    norm_intra = clamp(intra_score / 100.0, -1.0, 1.0)
+    norm_daily = clamp(swing_score / 100.0, -1.0, 1.0)
+    norm_mom = clamp(roc6 / 0.01, -1.0, 1.0)  # a 1% 30-minute move gets full weight
+    drift_atr = 0.30 * norm_intra + 0.12 * norm_daily + 0.08 * norm_mom
+    target = price + drift_atr * atr_d * remaining
+    half_range = max(atr_d * 0.55 * (remaining ** 0.5), price * 0.003)
+    low = max(0.01, target - half_range)
+    high = target + half_range
+    bias_pct = (target - price) / price * 100.0
+    direction = "higher" if target > price * 1.001 else ("lower" if target < price * 0.999 else "flat")
+    return {
+        "price": round(target, 2),
+        "low": round(low, 2),
+        "high": round(high, 2),
+        "scope": scope,
+        "direction": direction,
+        "bias_pct": round(bias_pct, 2),
+        "atr_daily": round(atr_d, 3),
+        "session_remaining": round(remaining, 3),
+        "note": (
+            f"Suggestion only - current price {fmt(price)}, intraday score {intra_score:+.1f}, "
+            f"daily backdrop {swing_score:+.1f}, daily ATR {fmt(atr_d)}. "
+            f"Rough {scope} estimate around {fmt(target)} (range {fmt(low)}-{fmt(high)})."
+        ),
+    }
+
+
+def build_recommendation(price, swing_score, swing_sig, intra_score, intra_sig, plan, market_open):
+    """Day-trade-only suggestion (09:00-17:00 Stockholm), no swing/holding horizon."""
+    session_note = (
+        "Day-trade window is open (09:00-17:00 Stockholm) - sell before 17:00."
+        if market_open
+        else "Market is closed (day-trade hours 09:00-17:00 Stockholm) - treat this as a plan for the next session."
+    )
+    if intra_score >= DAY_TRADE_BUY_SCORE and swing_score > DAY_TRADE_DAILY_FLOOR:
         strategy = "DAY_TRADE"
-        action = "STRONG BUY" if intra_score >= 45 else "BUY"
+        action = "BUY"
+        strong = intra_score >= DAY_TRADE_STRONG_SCORE
+        strength = "strong setup" if strong else "setup"
         text = (
-            f"Day-trade setup: intraday score {intra_score:+.1f} ({intra_sig}) with daily backdrop {swing_sig}. "
-            f"Buy near {fmt(price)}, take profit around {fmt(plan['day_target'])}, stop-loss around {fmt(plan['day_stop'])}. "
-            f"Sell later in the session if the target is reached; exit if the stop breaks."
-        )
-    elif swing_score >= 20 and intra_score >= 0:
-        strategy = "SWING_HOLD"
-        action = "STRONG BUY" if swing_score >= 45 else "BUY"
-        text = (
-            f"Swing buy / hold 3-4 days: daily score {swing_score:+.1f} ({swing_sig}) and intraday confirms ({intra_score:+.1f}). "
-            f"Entry near {fmt(price)}, swing stop {fmt(plan['swing_stop'])}, target {fmt(plan['swing_target'])}. "
-            f"If it dips but the daily score stays positive, the indicators favour holding for a rebound over 3-4 days."
-        )
-    elif swing_score >= 20 and intra_score < 0:
-        strategy = "SWING_WAIT"
-        action = "BUY ON PULLBACK"
-        text = (
-            f"Daily trend is still positive ({swing_score:+.1f}, {swing_sig}) but intraday momentum is weak ({intra_score:+.1f}). "
-            f"Wait for price to reclaim VWAP/EMA9, or buy a small position near support; hold up to 3-4 days, "
-            f"stop at {fmt(plan['swing_stop'])}, target {fmt(plan['swing_target'])}."
-        )
-    elif combined <= -20 or (swing_score <= -20 and intra_score <= -20):
-        strategy = "SELL_AVOID"
-        action = "SELL / AVOID"
-        text = (
-            f"Bearish signals dominate (combined {combined:+.1f}, daily {swing_score:+.1f}, intraday {intra_score:+.1f}). "
-            f"Avoid new buys; if you hold, consider reducing/exiting and re-enter only after the daily score turns positive."
+            f"Day-trade suggestion: BUY ({strength}). Intraday score {intra_score:+.1f} ({intra_sig}) is above the "
+            f"+{DAY_TRADE_BUY_SCORE} threshold and the daily backdrop {swing_score:+.1f} ({swing_sig}) is above "
+            f"{DAY_TRADE_DAILY_FLOOR}. Entry near {fmt(price)}, take profit around {fmt(plan['day_target'])}, "
+            f"stop-loss around {fmt(plan['day_stop'])}. Sell later today, before 17:00 Stockholm; exit early if the stop breaks."
         )
     else:
-        strategy = "WAIT"
-        action = "HOLD / WAIT"
+        strategy = "NO_DAY_TRADE"
+        action = "NOT BUY"
+        blockers = []
+        if intra_score < DAY_TRADE_BUY_SCORE:
+            blockers.append(
+                f"intraday score {intra_score:+.1f} ({intra_sig}) is below the +{DAY_TRADE_BUY_SCORE} BUY threshold"
+            )
+        if swing_score <= DAY_TRADE_DAILY_FLOOR:
+            blockers.append(
+                f"daily backdrop {swing_score:+.1f} ({swing_sig}) is at or below {DAY_TRADE_DAILY_FLOOR} (too bearish)"
+            )
+        if not blockers:
+            blockers.append("the day-trade setup conditions are not met")
+        blockers_text = "; ".join(blockers)
+        blockers_text = blockers_text[:1].upper() + blockers_text[1:]
         text = (
-            f"Mixed signals (daily {swing_score:+.1f} {swing_sig}, intraday {intra_score:+.1f} {intra_sig}). "
-            f"No clear edge right now — wait for a BUY/SELL trigger before acting."
+            f"Day-trade suggestion: NOT BUY. {blockers_text}"
+            + f". No entry now - wait for intraday score >= +{DAY_TRADE_BUY_SCORE} while the daily backdrop stays "
+            f"above {DAY_TRADE_DAILY_FLOOR}."
         )
-    return strategy, action, text + not_open_note
+    return strategy, action, text + " " + session_note
 
 
 def analyze_symbol(item, daily, intraday, quote, intraday_note=""):
@@ -1049,27 +1370,23 @@ def analyze_symbol(item, daily, intraday, quote, intraday_note=""):
     if price is None:
         price = closes[-1]
 
-    # Daily / swing
-    swing_comps, ind = build_swing_components(closes, highs, lows, volumes, price)
+    # Daily backdrop calculation (10 indicator components + weekly candlestick patterns).
+    # Kept only as the "Daily trend filter" input to the intraday/day-trade score;
+    # no 3-4 day swing recommendation or holding plan is produced.
+    swing_comps, ind = build_swing_components(closes, highs, lows, volumes, price, daily_bars=daily)
     swing_score = weighted_score(swing_comps)
     swing_sig = signal_from_score(swing_score)
 
-    # Intraday / day trade
+    # Intraday / day-trade score (same components and weights as before)
     intra_comps, intra_ind = build_intraday_components(intraday, swing_score, swing_sig, price)
     intra_score = weighted_score(intra_comps) if intra_comps else 0.0
     intra_sig = signal_from_score(intra_score)
-
-    combined = round(0.6 * swing_score + 0.4 * intra_score, 1)
-    overall_sig = signal_from_score(combined)
 
     atr_d = ind.get("atr") or price * 0.02
     atr_i = intra_ind.get("atr") or price * 0.006
     day_risk = max(1.6 * atr_i, price * 0.004)
     day_stop = max(0.01, price - day_risk)
     day_target = price + 1.5 * day_risk
-    swing_risk = max(1.5 * atr_d, price * 0.01)
-    swing_stop = max(0.01, price - swing_risk)
-    swing_target = price + 2.0 * swing_risk
 
     plan = {
         "entry": round(price, 2),
@@ -1077,10 +1394,6 @@ def analyze_symbol(item, daily, intraday, quote, intraday_note=""):
         "day_target": round(day_target, 2),
         "day_risk_pct": round(day_risk / price * 100.0, 2) if price else None,
         "day_reward_risk": 1.5,
-        "swing_stop": round(swing_stop, 2),
-        "swing_target": round(swing_target, 2),
-        "swing_risk_pct": round(swing_risk / price * 100.0, 2) if price else None,
-        "swing_reward_risk": round(2.0 * swing_risk / swing_risk, 2) if swing_risk else None,
         "atr_daily": round(atr_d, 3),
         "atr_intraday": round(atr_i, 3),
         "vwap": round(intra_ind["vwap"], 3) if intra_ind.get("vwap") else None,
@@ -1088,14 +1401,19 @@ def analyze_symbol(item, daily, intraday, quote, intraday_note=""):
 
     mkt_open = market_open_approx()
     strategy, action, text = build_recommendation(
-        price, swing_score, swing_sig, intra_score, intra_sig, combined, plan, mkt_open
+        price, swing_score, swing_sig, intra_score, intra_sig, plan, mkt_open
     )
-
-    holding_note = ""
-    if strategy in ("SWING_HOLD", "SWING_WAIT"):
-        holding_note = (
-            f" If you already hold and are down: daily score {swing_score:+.1f} still supports a possible rebound within "
-            f"3-4 days; keep the swing stop at {fmt(swing_stop)} and avoid averaging down below it."
+    close_est = estimate_closing_price(price, intraday, intra_score, swing_score, atr_d, mkt_open)
+    if close_est:
+        plan.update({
+            "suggested_close": close_est["price"],
+            "suggested_close_low": close_est["low"],
+            "suggested_close_high": close_est["high"],
+            "suggested_close_scope": close_est["scope"],
+        })
+        text += (
+            f" Suggested {close_est['scope']}: around {fmt(close_est['price'])} "
+            f"(rough range {fmt(close_est['low'])}-{fmt(close_est['high'])}; suggestion only, not a guarantee)."
         )
 
     return {
@@ -1113,23 +1431,41 @@ def analyze_symbol(item, daily, intraday, quote, intraday_note=""):
         "updated_at": now_iso(),
         "epoch": time.time(),
         "market_open": mkt_open,
+        "session": "09:00-17:00 Stockholm",
         "daily_bars": len(daily),
         "intraday_bars": len(intraday),
         "intraday_note": intraday_note,
-        "swing_score": swing_score,
-        "swing_signal": swing_sig,
-        "intraday_score": intra_score,
-        "intraday_signal": intra_sig,
-        "combined_score": combined,
-        "overall_signal": overall_sig,
+        "suggestion": action,
         "strategy": strategy,
         "action": action,
-        "recommendation": text + holding_note,
+        "recommendation": text,
+        "day_trade": {
+            "suggestion": action,
+            "score": intra_score,
+            "signal": intra_sig,
+            "buy_threshold": DAY_TRADE_BUY_SCORE,
+            "daily_filter_score": swing_score,
+            "daily_filter_signal": swing_sig,
+            "daily_filter_floor": DAY_TRADE_DAILY_FLOOR,
+            "session": "09:00-17:00 Stockholm",
+            "market_open": mkt_open,
+            "entry": plan["entry"],
+            "stop": plan["day_stop"],
+            "target": plan["day_target"],
+            "risk_pct": plan["day_risk_pct"],
+            "reward_risk": plan["day_reward_risk"],
+        },
         "trade_plan": plan,
+        "closing_estimate": close_est,
+        # Daily backdrop is exposed for transparency and used by the daily trend filter.
+        "swing_score": swing_score,
+        "swing_signal": swing_sig,
         "swing_components": swing_comps,
+        "intraday_score": intra_score,
+        "intraday_signal": intra_sig,
         "intraday_components": intra_comps,
-        "reasons_bullish": top_reasons(swing_comps + intra_comps, True, 4),
-        "reasons_bearish": top_reasons(swing_comps + intra_comps, False, 4),
+        "reasons_bullish": top_reasons(intra_comps, True, 4),
+        "reasons_bearish": top_reasons(intra_comps, False, 4),
         "indicators": {
             "sma20": ind.get("sma20"),
             "sma50": ind.get("sma50"),
@@ -1146,6 +1482,7 @@ def analyze_symbol(item, daily, intraday, quote, intraday_note=""):
             "mfi": ind.get("mfi"),
             "supertrend": ind.get("supertrend"),
             "supertrend_dir": ind.get("supertrend_dir"),
+            "candlestick_score": ind.get("candlestick_score"),
             "vwap": intra_ind.get("vwap"),
         },
     }
@@ -1309,36 +1646,21 @@ class SignalEngine:
         with self.lock:
             prev = self.analyses.get(oid)
             self.analyses[oid] = analysis
-            if alert and prev and prev.get("overall_signal"):
-                old = prev["overall_signal"]
-                new = analysis["overall_signal"]
-                old_action = prev.get("action") or ""
-                new_action = analysis.get("action") or ""
-                trigger = {"STRONG BUY", "BUY", "SELL", "STRONG SELL"}
-                trigger_actions = {"BUY", "STRONG BUY", "SELL / AVOID"}
-                overall_changed = old != new and (old in trigger or new in trigger)
-                action_changed = (
-                    old_action != new_action
-                    and (old_action in trigger_actions or new_action in trigger_actions)
-                )
-                if overall_changed or action_changed:
-                    if overall_changed:
-                        from_label, to_label = old, new
-                        if action_changed and new_action:
-                            to_label = f"{new} / {new_action}"
-                    else:
-                        from_label, to_label = old_action, new_action
+            if alert and prev and prev.get("suggestion") in ("BUY", "NOT BUY"):
+                old = prev["suggestion"]
+                new = analysis.get("suggestion")
+                if new in ("BUY", "NOT BUY") and old != new:
                     alert_obj = {
                         "time": analysis["updated_at"],
                         "epoch": time.time(),
                         "orderBookId": oid,
                         "name": analysis["name"],
-                        "from": from_label,
-                        "to": to_label,
+                        "from": old,
+                        "to": new,
                         "price": analysis["price"],
                         "currency": analysis["currency"],
-                        "score": analysis["combined_score"],
-                        "message": f"{analysis['name']}: {from_label} -> {to_label} at {analysis['price']} {analysis['currency']}".strip(),
+                        "score": analysis["intraday_score"],
+                        "message": f"{analysis['name']}: {old} -> {new} at {analysis['price']} {analysis['currency']}".strip(),
                     }
                     self.alerts.insert(0, alert_obj)
                     self.alerts = self.alerts[:100]
@@ -1609,17 +1931,25 @@ def print_analysis(a: dict):
     print("=" * 72)
     print(f"{a['name']} ({a.get('ticker', '')})   price {fmt(a['price'])} {a.get('currency', '')}")
     print(
-        f"Overall: {a['overall_signal']} (combined {a['combined_score']:+.1f}) | "
-        f"Swing: {a['swing_signal']} ({a['swing_score']:+.1f}) | "
-        f"Intraday: {a['intraday_signal']} ({a['intraday_score']:+.1f})"
+        f"Day-trade suggestion: {a['suggestion']}  |  "
+        f"Intraday score: {a['intraday_signal']} ({a['intraday_score']:+.1f})  |  "
+        f"Daily trend filter: {a['swing_signal']} ({a['swing_score']:+.1f})"
     )
-    print(f"Action: {a['action']}  |  Strategy: {a['strategy']}  |  Market open: {a['market_open']}")
+    print(f"Strategy: {a['strategy']}  |  Session: {a.get('session', '09:00-17:00 Stockholm')}  |  Market open: {a['market_open']}")
     print(a["recommendation"])
     p = a["trade_plan"]
+    rr = p.get("day_reward_risk")
     print(
-        f"Plan: entry {p['entry']} | day stop {p['day_stop']} / target {p['day_target']} | "
-        f"swing stop {p['swing_stop']} / target {p['swing_target']}"
+        f"Plan: entry {p['entry']} | day stop {p['day_stop']} / day target {p['day_target']}"
+        + (f" | reward:risk {rr}" if rr is not None else "")
+        + " | sell before 17:00 Stockholm"
     )
+    if p.get("suggested_close") is not None:
+        print(
+            f"Suggested close ({p.get('suggested_close_scope', 'suggestion only')}): "
+            f"{fmt(p['suggested_close'])} (rough range {fmt(p.get('suggested_close_low'))}-{fmt(p.get('suggested_close_high'))}) "
+            "- suggestion only, not a guarantee"
+        )
     print("Bullish: " + ("; ".join(a["reasons_bullish"]) or "-"))
     print("Bearish: " + ("; ".join(a["reasons_bearish"]) or "-"))
 
@@ -1653,7 +1983,7 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1", help="Host to bind (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Port to listen on (default 8080)")
     ap.add_argument("--refresh", type=int, default=600, help="Background refresh interval in seconds (default 600 = 10 min)")
-    ap.add_argument("--analyze", metavar="QUERY", help="Analyze one share once in the terminal and exit")
+    ap.add_argument("--analyze", metavar="QUERY", help="Analyze one share once (day-trade BUY / NOT BUY suggestion) and exit")
     ap.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically")
     args = ap.parse_args()
 
@@ -1686,9 +2016,10 @@ def main() -> int:
 
     url = f"http://{args.host}:{chosen_port}/"
     print("=" * 72)
-    print(" Avanza Signal Dashboard")
+    print(" Avanza Day Trade Dashboard")
     print(f" URL: {url}")
-    print(f" Background refresh: every {engine.refresh_seconds} seconds (auto-alerts on signal change)")
+    print(f" Day-trade session: 09:00-17:00 Stockholm | Background refresh: every {engine.refresh_seconds} seconds")
+    print(f" Suggestion threshold: intraday >= +{DAY_TRADE_BUY_SCORE} and daily backdrop > {DAY_TRADE_DAILY_FLOOR}")
     print(" Press Ctrl+C to stop")
     print("=" * 72)
     if not args.no_browser:
